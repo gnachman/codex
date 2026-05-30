@@ -18,6 +18,17 @@ impl ChatWidget {
         self.refresh_status_surfaces();
     }
 
+    /// Finalize the tab-status side of a turn ending.
+    ///
+    /// Ordering is load-bearing: clear `current_activity` (Some→None) *before*
+    /// flipping to Idle, so the Idle emission from `update_task_running_state()`
+    /// carries `last: …` in one write rather than on the throttled follow-up.
+    /// Centralised so the two finalize call sites can't drift.
+    pub(super) fn finalize_turn_tab_status(&mut self) {
+        self.bottom_pane.set_current_activity(None);
+        self.update_task_running_state();
+    }
+
     pub(super) fn collect_runtime_metrics_delta(&mut self) {
         if let Some(delta) = self.session_telemetry.runtime_metrics_summary() {
             self.apply_runtime_metrics_delta(delta);
@@ -163,7 +174,7 @@ impl ChatWidget {
         self.status_state.pending_status_indicator_restore = false;
         self.input_queue.user_turn_pending_start = false;
         self.turn_lifecycle.finish();
-        self.update_task_running_state();
+        self.finalize_turn_tab_status();
         self.running_commands.clear();
         self.suppressed_exec_calls.clear();
         self.last_unified_wait = None;
@@ -308,7 +319,7 @@ impl ChatWidget {
         // Reset running state and clear streaming buffers.
         self.input_queue.user_turn_pending_start = false;
         self.turn_lifecycle.finish();
-        self.update_task_running_state();
+        self.finalize_turn_tab_status();
         self.running_commands.clear();
         self.suppressed_exec_calls.clear();
         self.last_unified_wait = None;

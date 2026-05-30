@@ -239,9 +239,20 @@ pub(crate) struct BottomPane {
     context_window_percent: Option<i64>,
     context_window_used_tokens: Option<i64>,
     keymap: RuntimeKeymap,
-    /// Last `TabStatus` emitted via OSC 21337; used to suppress redundant
-    /// writes so we don't repaint the tab on every state recomputation.
-    last_tab_status: Option<TabStatus>,
+    /// Last (status, detail) emitted via OSC 21337; used to suppress redundant
+    /// writes so we don't repaint the tab on every redraw.
+    last_tab_status: Option<(TabStatus, Option<String>)>,
+    /// When we last actually wrote an OSC 21337 sequence. Used to throttle
+    /// detail-only updates so we don't spam the terminal at the render rate.
+    last_tab_status_emit_at: Option<Instant>,
+    /// OSC-only "what codex is doing now", set by `ChatWidget` at exec/tool
+    /// start and cleared at end. Separate from the visible status widget so we
+    /// can feed the tab indicator without changing the TUI.
+    current_activity: Option<String>,
+    /// Prior `current_activity`, captured when it clears. Surfaced as Idle-state
+    /// detail ("what just finished") and reset on the next turn so it doesn't
+    /// shadow a fresh Working state.
+    last_activity: Option<String>,
     /// Gates OSC 21337 emission. Defaults to true; ChatWidget sets the
     /// actual value from `config.tui_tab_status` after construction.
     tab_status_enabled: bool,
@@ -303,6 +314,9 @@ impl BottomPane {
             context_window_used_tokens: None,
             keymap,
             last_tab_status: None,
+            last_tab_status_emit_at: None,
+            current_activity: None,
+            last_activity: None,
             tab_status_enabled: true,
         }
     }
@@ -313,13 +327,53 @@ impl BottomPane {
         self.tab_status_enabled = enabled;
     }
 
-    /// Compute the desired tab-status state from current task + modal state.
+    /// Replace the OSC-only "current activity" summary: the highest-priority
+    /// `detail` source during Working. Callers set it when a discrete activity
+    /// (exec, tool call) starts and clear it when it ends; the Some→None
+    /// transition captures the prior value as `last_activity` for Idle detail.
+    pub(crate) fn set_current_activity(&mut self, activity: Option<String>) {
+        let new = activity
+            .map(|a| a.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.current_activity == new {
+            return;
+        }
+        if new.is_none()
+            && let Some(prev) = self.current_activity.take()
+        {
+            self.last_activity = Some(prev);
+        }
+        self.current_activity = new;
+        self.refresh_tab_status();
+    }
+
+    /// Compute the desired (status, detail) pair from task + modal state.
     ///
-    /// Waiting pre-empts Working: a user-blocking modal is the more important
-    /// signal to surface. Waiting reads the same `terminal_title_requires_action`
-    /// signal as the title indicator, so the two can never disagree.
-    fn desired_tab_status(&self) -> TabStatus {
-        if self.terminal_title_requires_action() {
+    /// Waiting pre-empts Working (the more important signal); Idle is reported
+    /// rather than cleared (shutdown does the final clear). The Waiting decision
+    /// and its detail both read `active_view()`, so the dot and the detail
+    /// always describe the same view.
+    fn desired_tab_status(&self) -> (TabStatus, Option<String>) {
+        // Share the class helper with refresh_tab_status_at's cheap bail so
+        // the two can't drift on how Waiting is decided.
+        let class = self.desired_tab_class();
+        let detail = match class {
+            TabStatus::Waiting => self
+                .active_view()
+                .and_then(BottomPaneView::tab_status_detail),
+            TabStatus::Working => self.working_detail(),
+            // "last:" marks this as what just finished, not current.
+            TabStatus::Idle => self.last_activity.as_ref().map(|a| format!("last: {a}")),
+        };
+        (class, detail)
+    }
+
+    /// Status class only, no detail materialisation. Lets `refresh_tab_status_at`
+    /// bail before parsing/allocating on busy redraws (e.g. the ambient pet
+    /// driving frames during a Waiting modal) that the throttle would discard.
+    fn desired_tab_class(&self) -> TabStatus {
+        let active = self.active_view();
+        if active.is_some_and(BottomPaneView::terminal_title_requires_action) {
             TabStatus::Waiting
         } else if self.is_task_running {
             TabStatus::Working
@@ -328,21 +382,108 @@ impl BottomPane {
         }
     }
 
-    /// Emit an OSC 21337 update if the desired state differs from what we
-    /// last wrote. Invoked at state-class transitions only.
+    /// Compose the Working-state detail from `current_activity` (most specific),
+    /// then the status widget's dynamic header and the first line of its details,
+    /// joined with " • ". The "Working" header is dropped (it duplicates the
+    /// status label). Falls back to "after: <last activity>" when nothing
+    /// concrete is available.
+    ///
+    /// `inline_message` is excluded on purpose: it carries unified-exec footer
+    /// scaffolding ("/ps", "/stop"), not codex activity.
+    fn working_detail(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        // Most specific signal codex has during a turn.
+        if let Some(activity) = &self.current_activity {
+            parts.push(activity.clone());
+        }
+        // Skip a candidate already substring-covered by an existing part
+        // (e.g. activity "Run cargo build" vs details "cargo build").
+        let push_if_new = |parts: &mut Vec<String>, candidate: &str| {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if parts
+                .iter()
+                .any(|p| p.contains(trimmed) || trimmed.contains(p.as_str()))
+            {
+                return;
+            }
+            parts.push(trimmed.to_string());
+        };
+        if let Some(status) = self.status.as_ref() {
+            let header = status.header();
+            if header != "Working" && !header.is_empty() {
+                push_if_new(&mut parts, header);
+            }
+            if let Some(first_line) = status.details().and_then(|d| d.lines().next()) {
+                push_if_new(&mut parts, first_line);
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join(" • "));
+        }
+        // Between tool calls (thinking/streaming): turns can run for minutes,
+        // so surface the last activity as "after: X" continuity rather than
+        // leaving the detail blank.
+        self.last_activity.as_ref().map(|a| format!("after: {a}"))
+    }
+
+    /// Emit an OSC update when the desired (status, detail) differs and either
+    /// the class changed or the detail-rate-limit window has elapsed. Called on
+    /// state transitions and from `pre_draw_tick` (which catches detail churn).
     fn refresh_tab_status(&mut self) {
+        self.refresh_tab_status_at(Instant::now());
+    }
+
+    /// `refresh_tab_status` with an injected clock for deterministic throttle
+    /// tests.
+    ///
+    /// The action-required terminal title is a sibling emitter on a separate
+    /// loop; both read `terminal_title_requires_action()` (so dot and title
+    /// can't disagree), but their emit timing can briefly diverge.
+    fn refresh_tab_status_at(&mut self, now: Instant) {
+        const MIN_DETAIL_INTERVAL: Duration = Duration::from_millis(250);
+
         if !self.tab_status_enabled {
             return;
         }
+        // Cheap class-only bail before materialising detail: the full path
+        // re-parses the pending command (Waiting) or re-allocates
+        // working_detail (Working) every frame, so skip it while the throttle
+        // would discard the result. This only covers the throttle window; past
+        // it, refreshes pay the cost and rely on the equality check below.
+        // Bounded by frame rate, so acceptable.
+        let desired_class = self.desired_tab_class();
+        let last_class = self.last_tab_status.as_ref().map(|(s, _)| *s);
+        let status_class_changed = last_class != Some(desired_class);
+        if !status_class_changed && let Some(last) = self.last_tab_status_emit_at {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < MIN_DETAIL_INTERVAL {
+                // Within the throttle window. Defer; schedule a frame so we
+                // re-check once the window elapses.
+                self.frame_requester
+                    .schedule_frame_in(MIN_DETAIL_INTERVAL - elapsed);
+                return;
+            }
+        }
+        // Only now do we pay for detail.
         let desired = self.desired_tab_status();
-        if self.last_tab_status == Some(desired) {
+        if self.last_tab_status.as_ref() == Some(&desired) {
+            // No write, but re-arm the window: otherwise a continuously
+            // redrawing scene would recompute the full detail every frame
+            // once the first window elapsed (emit_at never advancing).
+            // Class changes still bypass the throttle; a detail change still
+            // defers.
+            self.last_tab_status_emit_at = Some(now);
             return;
         }
-        if let Err(err) = set_tab_status(desired) {
+        if let Err(err) = set_tab_status(desired.0, desired.1.as_deref()) {
             tracing::debug!(error = %err, "failed to set tab status");
             return;
         }
         self.last_tab_status = Some(desired);
+        self.last_tab_status_emit_at = Some(now);
     }
 
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -542,7 +683,8 @@ impl BottomPane {
         self.view_stack.push(view);
         self.schedule_active_view_frame();
         // The new top-of-stack may be a user-blocking modal, so re-evaluate
-        // (the tab moves to Waiting when the view declares it).
+        // (reads terminal_title_requires_action() and tab_status_detail() off
+        // the active view, moving the tab to Waiting with the right detail).
         self.refresh_tab_status();
         self.request_redraw();
     }
@@ -620,6 +762,8 @@ impl BottomPane {
             modal.enqueue_request(delayed.request);
         }
         self.pause_status_timer_for_modal();
+        // Waiting detail is read live from ApprovalOverlay::tab_status_detail
+        // at refresh time, so nothing to cache here.
         self.push_view(Box::new(modal));
     }
 
@@ -790,9 +934,9 @@ impl BottomPane {
         self.composer.sync_popups();
         self.maybe_show_delayed_approval_requests_at(now);
         self.schedule_active_view_frame();
-        // Poll every frame: the imperative refresh at push/task-state sites
-        // misses transitions where a pop into a non-empty stack changes the
-        // active view, or where a dismissal bypasses on_active_view_complete.
+        // Poll every frame to catch (1) class transitions the imperative
+        // refresh sites miss (a pop into a non-empty stack) and (2) detail
+        // churn as tools fire. refresh_tab_status throttles the writes.
         self.refresh_tab_status();
     }
 
@@ -1016,10 +1160,10 @@ impl BottomPane {
         self.status.is_some()
     }
 
-    /// Test-only view of the last OSC 21337 tab status we wrote.
+    /// Test-only view of the last (status, detail) we wrote via OSC 21337.
     #[cfg(test)]
-    pub(crate) fn last_tab_status_for_test(&self) -> Option<TabStatus> {
-        self.last_tab_status
+    pub(crate) fn last_tab_status_for_test(&self) -> Option<(TabStatus, Option<String>)> {
+        self.last_tab_status.clone()
     }
 
     #[cfg(test)]
@@ -1050,6 +1194,11 @@ impl BottomPane {
 
         if running {
             if !was_running {
+                // Fresh turn: drop the prior Idle's "last: X". Also clear
+                // current_activity defensively, so a tool whose end event
+                // never arrived can't leak a stale "Run X" into this turn.
+                self.last_activity = None;
+                self.current_activity = None;
                 if self.status.is_none() {
                     self.status = Some(StatusIndicatorWidget::new(
                         self.app_event_tx.clone(),
@@ -1535,7 +1684,7 @@ impl BottomPane {
         self.set_composer_input_enabled(/*enabled*/ true, /*placeholder*/ None);
         // Re-evaluate so completion paths that bypass
         // pop_active_view_with_completion (paste-completes-modal, shutdown
-        // view_stack.clear) still drop out of Waiting.
+        // view_stack.clear) still drop out of Waiting via this method.
         self.refresh_tab_status();
     }
 
@@ -2005,6 +2154,10 @@ mod tests {
         })
     }
 
+    fn working() -> (TabStatus, Option<String>) {
+        (TabStatus::Working, None)
+    }
+
     #[test]
     fn tab_status_disabled_suppresses_emission() {
         // Refresh must honor the `tui.tab_status = false` opt-out: nothing
@@ -2021,40 +2174,335 @@ mod tests {
 
     #[test]
     fn tab_status_transitions_through_a_typical_turn() {
+        // Working → Waiting (approval, with detail from ApprovalOverlay) →
+        // Working → Idle.
         let features = Features::with_defaults();
         let mut pane = fresh_pane();
         pane.refresh_tab_status();
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Idle));
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Idle, None))
+        );
 
         pane.set_task_running(/*running*/ true);
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Working));
+        assert_eq!(pane.last_tab_status_for_test(), Some(working()));
 
         pane.push_approval_request(exec_request(), &features);
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Waiting));
+        let (status, detail) = pane
+            .last_tab_status_for_test()
+            .expect("approval push should emit Waiting");
+        assert_eq!(status, TabStatus::Waiting);
+        assert!(
+            detail.is_some(),
+            "Waiting detail should be derived live from the approval overlay"
+        );
 
         let _ = pane.on_ctrl_c();
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Working));
+        assert_eq!(pane.last_tab_status_for_test(), Some(working()));
 
         pane.set_task_running(/*running*/ false);
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Idle));
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Idle, None))
+        );
     }
 
     #[test]
     fn tab_status_clears_via_on_active_view_complete_bypass() {
-        // Some completion paths bypass pop_active_view_with_completion
-        // (handle_paste's view-complete branch, show_shutdown_in_progress).
-        // Driving state off on_active_view_complete must drop out of Waiting
-        // for those too.
+        // Regression: some completion paths bypass
+        // `pop_active_view_with_completion` — `handle_paste`'s view-
+        // complete branch clears the stack and calls
+        // `on_active_view_complete` directly, as does
+        // `show_shutdown_in_progress`. Drop-out must work for those too.
         let features = Features::with_defaults();
         let mut pane = fresh_pane();
         pane.set_task_running(/*running*/ true);
         pane.push_approval_request(exec_request(), &features);
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Waiting));
+        assert_eq!(
+            pane.last_tab_status_for_test().map(|(s, _)| s),
+            Some(TabStatus::Waiting)
+        );
 
-        // Simulate handle_paste's view-complete branch: clear then complete.
+        // Simulate a view-complete-bypassing-pop drop, identical to what
+        // `handle_paste`'s view_complete branch does.
         pane.view_stack.clear();
         pane.on_active_view_complete();
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Working));
+        assert_eq!(pane.last_tab_status_for_test(), Some(working()));
+    }
+
+    #[test]
+    fn tab_status_throttles_detail_only_changes_then_flushes() {
+        // A detail-only change within the 250 ms window must not emit; once
+        // the window elapses, the next refresh flushes the pending detail.
+        // White-box: drive the clock so timestamps are deterministic.
+        let t0 = Instant::now();
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+
+        // Seed an initial Working+detail emission at t0.
+        pane.current_activity = Some("Run cargo build".to_string());
+        pane.refresh_tab_status_at(t0);
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Working, Some("Run cargo build".to_string()))),
+        );
+
+        // Detail churns within the throttle window — should be deferred.
+        pane.current_activity = Some("Run cargo test".to_string());
+        pane.refresh_tab_status_at(t0 + Duration::from_millis(100));
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Working, Some("Run cargo build".to_string()))),
+            "detail-only change inside the 250 ms window must not emit",
+        );
+
+        // After the window has passed, the pending detail emits.
+        pane.refresh_tab_status_at(t0 + Duration::from_millis(260));
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Working, Some("Run cargo test".to_string()))),
+            "throttled detail must land once the window has elapsed",
+        );
+    }
+
+    #[test]
+    fn working_detail_drops_default_working_header() {
+        // A "Working" header is the no-op default — it would just duplicate
+        // the OSC `status` label. working_detail should drop it.
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.ensure_status_indicator();
+        if let Some(status) = pane.status.as_mut() {
+            status.update_header("Working".to_string());
+        }
+        assert_eq!(pane.working_detail(), None);
+    }
+
+    #[test]
+    fn working_detail_surfaces_non_default_header() {
+        // Reasoning-derived headers ("Thinking", "Reading repo structure",
+        // …) flow through as the Working detail.
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.ensure_status_indicator();
+        if let Some(status) = pane.status.as_mut() {
+            status.update_header("Thinking".to_string());
+        }
+        assert_eq!(pane.working_detail(), Some("Thinking".to_string()));
+    }
+
+    #[test]
+    fn working_detail_joins_activity_header_and_details_first_line() {
+        // current_activity leads, then the dynamic header, then the first
+        // line of details — joined with " • ".
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.current_activity = Some("Run cargo build".to_string());
+        pane.ensure_status_indicator();
+        if let Some(status) = pane.status.as_mut() {
+            status.update_header("Thinking".to_string());
+            status.update_details(
+                Some("optimising release profile\nsecond line".to_string()),
+                StatusDetailsCapitalization::Preserve,
+                STATUS_DETAILS_DEFAULT_MAX_LINES,
+            );
+        }
+        assert_eq!(
+            pane.working_detail(),
+            Some("Run cargo build • Thinking • optimising release profile".to_string()),
+        );
+    }
+
+    #[test]
+    fn working_detail_dedups_substring_overlap() {
+        // push_if_new drops a substring-covered candidate, guarding against
+        // "Run cargo build • cargo build" when details echoes the activity.
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.current_activity = Some("Run cargo build".to_string());
+        pane.ensure_status_indicator();
+        if let Some(status) = pane.status.as_mut() {
+            status.update_details(
+                Some("cargo build".to_string()),
+                StatusDetailsCapitalization::Preserve,
+                STATUS_DETAILS_DEFAULT_MAX_LINES,
+            );
+        }
+        assert_eq!(pane.working_detail(), Some("Run cargo build".to_string()));
+    }
+
+    #[test]
+    fn working_detail_falls_back_to_after_last_activity() {
+        // No current_activity and no widget parts: fall back to the most
+        // recent activity as "after: X" continuity.
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.last_activity = Some("Run cargo build".to_string());
+        assert_eq!(
+            pane.working_detail(),
+            Some("after: Run cargo build".to_string())
+        );
+    }
+
+    #[test]
+    fn set_current_activity_rolls_into_last_activity_on_clear() {
+        // The Some→None transition is what feeds the Idle "last: X" and
+        // Working "after: X" continuity strings.
+        let mut pane = fresh_pane();
+        pane.set_current_activity(Some("Run cargo test".to_string()));
+        assert_eq!(pane.current_activity.as_deref(), Some("Run cargo test"));
+        assert_eq!(pane.last_activity, None);
+
+        pane.set_current_activity(None);
+        assert_eq!(pane.current_activity, None);
+        assert_eq!(pane.last_activity.as_deref(), Some("Run cargo test"));
+    }
+
+    #[test]
+    fn idle_detail_surfaces_last_activity_then_clears_on_new_turn() {
+        // After a turn's last exec ends, Idle's detail reads "last: X".
+        // When the next turn begins (set_task_running(true)), the prior
+        // turn's last_activity is cleared so it doesn't shadow a fresh
+        // Working state.
+        let mut pane = fresh_pane();
+        pane.last_activity = Some("Run cargo build".to_string());
+        // Mirror what set_task_running(false) would have produced: not
+        // task_running, last_activity set.
+        pane.is_task_running = false;
+        assert_eq!(
+            pane.desired_tab_status(),
+            (TabStatus::Idle, Some("last: Run cargo build".to_string())),
+        );
+
+        pane.set_task_running(/*running*/ true);
+        assert_eq!(pane.last_activity, None);
+        assert_eq!(
+            pane.desired_tab_status(),
+            (TabStatus::Working, None),
+            "fresh turn must not surface stale `last:` in either state",
+        );
+    }
+
+    #[test]
+    fn tab_status_rearms_throttle_on_suppressed_equality_write() {
+        // After the window expires, an equality-suppressed refresh must still
+        // advance last_tab_status_emit_at so steady-state frames keep taking
+        // the cheap class-only bail rather than recomputing every frame.
+        let t0 = Instant::now();
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+
+        // Seed an initial emit at t0.
+        pane.current_activity = Some("Run cargo build".to_string());
+        pane.refresh_tab_status_at(t0);
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Working, Some("Run cargo build".to_string()))),
+        );
+
+        // After the window has passed, refresh with identical desired
+        // state. No write happens (equality), but the emit_at timestamp
+        // should advance to `now` so the cheap bail covers continuous
+        // redraws afterwards.
+        let later = t0 + Duration::from_millis(400);
+        pane.refresh_tab_status_at(later);
+
+        // Detail-only change 100 ms after `later`: re-arming anchors the
+        // window there, so this defers (last_tab_status stays old). Without
+        // re-arming, elapsed would be 500 ms from t0 and it would emit.
+        pane.current_activity = Some("Run cargo test".to_string());
+        pane.refresh_tab_status_at(later + Duration::from_millis(100));
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Working, Some("Run cargo build".to_string()))),
+            "throttle window should have re-armed on the equality-suppressed refresh",
+        );
+    }
+
+    #[test]
+    fn set_task_running_resets_current_activity_on_fresh_turn() {
+        // If a tool's end event never arrived and finalize never ran,
+        // fresh-turn set_task_running(true) must drop the stale activity.
+        let mut pane = fresh_pane();
+        pane.current_activity = Some("Run cargo build".to_string());
+        pane.last_activity = Some("Read foo.rs".to_string());
+
+        // Simulate "task was already done, then a new turn begins".
+        pane.is_task_running = false;
+        pane.set_task_running(/*running*/ true);
+        assert_eq!(
+            pane.current_activity, None,
+            "stale current_activity from a never-ended tool must not leak into the new turn",
+        );
+        assert_eq!(pane.last_activity, None);
+    }
+
+    #[test]
+    fn turn_finalize_ordering_emits_idle_with_last_activity_in_one_write() {
+        // finalize_turn_tab_status must call set_current_activity(None) before
+        // the Idle transition so the Idle emission carries `last: …` in one
+        // write rather than on a throttled follow-up.
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.set_current_activity(Some("Run cargo build".to_string()));
+        pane.refresh_tab_status();
+        assert_eq!(
+            pane.last_tab_status_for_test().map(|(s, _)| s),
+            Some(TabStatus::Working),
+        );
+
+        // Mirror the finalize helper's ordering.
+        pane.set_current_activity(None);
+        pane.set_task_running(/*running*/ false);
+
+        assert_eq!(
+            pane.last_tab_status_for_test(),
+            Some((TabStatus::Idle, Some("last: Run cargo build".to_string()))),
+            "Idle emission must carry the correct `last:` detail in one write",
+        );
+    }
+
+    #[test]
+    fn tab_status_status_class_change_bypasses_throttle() {
+        // Class transitions must emit immediately, never gated by the throttle.
+        let t0 = Instant::now();
+        let mut pane = fresh_pane();
+        pane.is_task_running = true;
+        pane.refresh_tab_status_at(t0);
+        assert_eq!(
+            pane.last_tab_status_for_test().map(|(s, _)| s),
+            Some(TabStatus::Working)
+        );
+
+        // Inside the throttle window, transition Working → Idle.
+        pane.is_task_running = false;
+        pane.refresh_tab_status_at(t0 + Duration::from_millis(50));
+        assert_eq!(
+            pane.last_tab_status_for_test().map(|(s, _)| s),
+            Some(TabStatus::Idle),
+            "status-class change must bypass the throttle",
+        );
+    }
+
+    #[test]
+    fn tab_status_disabled_suppresses_all_emission() {
+        // With the opt-out applied, last_tab_status stays None across
+        // Working / Waiting / Idle.
+        let features = Features::with_defaults();
+        let mut pane = fresh_pane();
+        pane.set_tab_status_enabled(/*enabled*/ false);
+
+        pane.set_task_running(/*running*/ true);
+        assert_eq!(pane.last_tab_status_for_test(), None);
+
+        pane.push_approval_request(exec_request(), &features);
+        assert_eq!(pane.last_tab_status_for_test(), None);
+
+        let _ = pane.on_ctrl_c();
+        assert_eq!(pane.last_tab_status_for_test(), None);
+
+        pane.set_task_running(/*running*/ false);
+        assert_eq!(pane.last_tab_status_for_test(), None);
     }
 
     #[test]
@@ -2070,20 +2518,23 @@ mod tests {
         pane.show_view(Box::new(DismissibleView::default()));
         pane.set_task_running(/*running*/ true);
         assert_eq!(
-            pane.last_tab_status_for_test(),
+            pane.last_tab_status_for_test().map(|(s, _)| s),
             Some(TabStatus::Working),
             "non-action underlay shouldn't move us off Working",
         );
 
         pane.push_approval_request(exec_request(), &features);
-        assert_eq!(pane.last_tab_status_for_test(), Some(TabStatus::Waiting));
+        assert_eq!(
+            pane.last_tab_status_for_test().map(|(s, _)| s),
+            Some(TabStatus::Waiting)
+        );
 
         // Cancel: DismissibleView remains underneath, so on_active_view_complete
         // does not fire and only the per-frame poll catches the transition.
         let _ = pane.on_ctrl_c();
         pane.pre_draw_tick();
         assert_eq!(
-            pane.last_tab_status_for_test(),
+            pane.last_tab_status_for_test().map(|(s, _)| s),
             Some(TabStatus::Working),
             "pre_draw_tick must drop the tab out of Waiting once the \
              top of the stack is no longer action-required",
