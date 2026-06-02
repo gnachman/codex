@@ -13,6 +13,11 @@ pub(crate) fn strip_bash_lc_and_escape(command: &[String]) -> String {
     if let Some((_, script)) = extract_shell_command(command) {
         return script.to_string();
     }
+    // Relaxed fallback for flattened argv, so every display-only wrapper-strip
+    // path agrees. Approval matching in command_canonicalization stays strict.
+    if let Some((_, script)) = codex_shell_command::bash::extract_bash_command_joined(command) {
+        return script;
+    }
     escape_command(command)
 }
 
