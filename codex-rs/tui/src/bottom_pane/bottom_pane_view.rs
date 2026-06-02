@@ -131,6 +131,14 @@ pub(crate) trait BottomPaneView: Renderable {
         false
     }
 
+    /// Optional one-line summary of what this view is waiting on, surfaced as
+    /// the OSC 21337 `detail` field in the Waiting state. `None` (default)
+    /// shows the Waiting label alone. Views whose state advances internally
+    /// (e.g. ApprovalOverlay's queue) override this to stay in lockstep.
+    fn tab_status_detail(&self) -> Option<String> {
+        None
+    }
+
     /// Return the next time-based redraw this view needs while it is active.
     fn next_frame_delay(&self) -> Option<std::time::Duration> {
         None

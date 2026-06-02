@@ -255,16 +255,24 @@ impl ChatWidget {
         // Ensure the status indicator is visible while the command runs.
         self.bottom_pane.ensure_status_indicator();
         let parsed_cmd = self.annotate_skill_reads_in_parsed_cmd(parsed_cmd);
+        self.running_command_seq = self.running_command_seq.wrapping_add(1);
         self.running_commands.insert(
             id.clone(),
             RunningCommand {
                 command: command.clone(),
                 parsed_cmd: parsed_cmd.clone(),
                 source,
+                start_order: self.running_command_seq,
             },
         );
         let is_wait_interaction = matches!(source, ExecCommandSource::UnifiedExecInteraction);
         let command_display = command.join(" ");
+        // Surface the running command as tab-status detail. Prefer the parsed
+        // summary ("Read foo.rs", "Run python3 …"); fall back to the cleaned
+        // raw command.
+        let activity = crate::tab_status::format_parsed_command_for_tab_status(&parsed_cmd)
+            .unwrap_or_else(|| crate::tab_status::format_command_for_tab_status(&command));
+        self.bottom_pane.set_current_activity(Some(activity));
         let should_suppress_unified_wait = is_wait_interaction
             && self
                 .last_unified_wait
@@ -354,6 +362,11 @@ impl ChatWidget {
         let aggregated_output = aggregated_output.unwrap_or_default();
 
         let running = self.running_commands.remove(&id);
+        // Clear or roll the OSC tab-status activity using the most-
+        // recently-started survivor; see `next_running_command_tab_detail`
+        // for why the explicit ordinal exists.
+        let next_activity = next_running_command_tab_detail(&self.running_commands);
+        self.bottom_pane.set_current_activity(next_activity);
         if self.suppressed_exec_calls.remove(&id) {
             return;
         }
@@ -454,5 +467,95 @@ impl ChatWidget {
         if is_user_shell {
             self.maybe_send_next_queued_input();
         }
+    }
+}
+
+/// Pick the most-recently-started survivor in `running_commands` and format
+/// its tab-status detail.
+///
+/// Selection is by `start_order` rather than iteration order: `HashMap` order
+/// is unstable, so `.values().next()` would flicker the detail during
+/// concurrent execs. Pure function over the map so it can be tested directly.
+fn next_running_command_tab_detail(
+    running: &std::collections::HashMap<String, RunningCommand>,
+) -> Option<String> {
+    running.values().max_by_key(|rc| rc.start_order).map(|rc| {
+        crate::tab_status::format_parsed_command_for_tab_status(&rc.parsed_cmd)
+            .unwrap_or_else(|| crate::tab_status::format_command_for_tab_status(&rc.command))
+    })
+}
+
+#[cfg(test)]
+mod tab_status_tie_break_tests {
+    use super::RunningCommand;
+    use super::next_running_command_tab_detail;
+    use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
+    use codex_protocol::parse_command::ParsedCommand;
+    use std::collections::HashMap;
+
+    fn cmd(words: &[&str], start_order: u64) -> RunningCommand {
+        RunningCommand {
+            command: words.iter().map(|s| (*s).to_string()).collect(),
+            parsed_cmd: vec![ParsedCommand::Unknown {
+                cmd: words.join(" "),
+            }],
+            source: ExecCommandSource::Agent,
+            start_order,
+        }
+    }
+
+    #[test]
+    fn empty_map_returns_none() {
+        let running: HashMap<String, RunningCommand> = HashMap::new();
+        assert_eq!(next_running_command_tab_detail(&running), None);
+    }
+
+    #[test]
+    fn single_entry_surfaces_its_detail() {
+        let mut running = HashMap::new();
+        running.insert("a".to_string(), cmd(&["touch", "/tmp/a"], 1));
+        assert_eq!(
+            next_running_command_tab_detail(&running),
+            Some("Run touch /tmp/a".to_string()),
+        );
+    }
+
+    #[test]
+    fn picks_most_recently_started_by_start_order() {
+        // Why start_order exists: selection must be by ordinal, not hash
+        // order, or concurrent execs would flicker the detail.
+        let mut running = HashMap::new();
+        running.insert("first".to_string(), cmd(&["touch", "/tmp/first"], 1));
+        running.insert("second".to_string(), cmd(&["touch", "/tmp/second"], 2));
+        running.insert("third".to_string(), cmd(&["touch", "/tmp/third"], 3));
+        assert_eq!(
+            next_running_command_tab_detail(&running),
+            Some("Run touch /tmp/third".to_string()),
+        );
+
+        // Insertion order inverted vs start_order: result must still pick by
+        // start_order, not insertion.
+        let mut reversed = HashMap::new();
+        reversed.insert("third".to_string(), cmd(&["touch", "/tmp/third"], 3));
+        reversed.insert("first".to_string(), cmd(&["touch", "/tmp/first"], 1));
+        reversed.insert("second".to_string(), cmd(&["touch", "/tmp/second"], 2));
+        assert_eq!(
+            next_running_command_tab_detail(&reversed),
+            Some("Run touch /tmp/third".to_string()),
+        );
+    }
+
+    #[test]
+    fn surviving_command_surfaces_after_more_recent_one_completes() {
+        // Two execs start; the more recent (B) completes, leaving A as the
+        // surviving detail.
+        let mut running = HashMap::new();
+        running.insert("a".to_string(), cmd(&["touch", "/tmp/a"], 1));
+        running.insert("b".to_string(), cmd(&["touch", "/tmp/b"], 2));
+        running.remove("b");
+        assert_eq!(
+            next_running_command_tab_detail(&running),
+            Some("Run touch /tmp/a".to_string()),
+        );
     }
 }

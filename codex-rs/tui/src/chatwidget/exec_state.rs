@@ -9,6 +9,10 @@ pub(super) struct RunningCommand {
     pub(super) command: Vec<String>,
     pub(super) parsed_cmd: Vec<ParsedCommand>,
     pub(super) source: ExecCommandSource,
+    /// Monotonic ordinal assigned at insert time, so callers can pick the
+    /// most-recent command deterministically (HashMap order isn't stable, so
+    /// `.values().next()` would flicker the tab-status detail).
+    pub(super) start_order: u64,
 }
 
 pub(super) struct UnifiedExecProcessSummary {
